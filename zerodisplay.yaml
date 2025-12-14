@@ -1,0 +1,437 @@
+esphome:
+  name: s3zero_bench_ui
+  friendly_name: S3Zero Bench UI
+  on_boot:
+    priority: 600
+    then:
+      - lambda: |-
+          pinMode(4, INPUT_PULLUP);  // Encoder A (CLK)
+          pinMode(5, INPUT_PULLUP);  // Encoder B (DT)
+          pinMode(6, INPUT_PULLUP);  // Encoder SW
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: arduino
+
+logger:
+  level: INFO
+
+api:
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid1
+  password: !secret wifi_password1
+  ap:
+    ssid: "s3zero-ui-fallback"
+    password: "hello1234"
+
+# Faster I2C helps keep UI responsive
+i2c:
+  sda: GPIO2
+  scl: GPIO1
+  scan: true
+  frequency: 400kHz
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+# ========= Home Assistant values =========
+sensor:
+  - platform: homeassistant
+    id: bench_temp
+    entity_id: sensor.esphome_web_83e438_bench_temperature
+
+  - platform: homeassistant
+    id: bench_humidity
+    entity_id: sensor.esphome_web_83e438_bench_humidity
+
+  - platform: homeassistant
+    id: bench_pressure
+    entity_id: sensor.esphome_web_83e438_bench_pressure
+
+  - platform: homeassistant
+    id: bench_gas
+    entity_id: sensor.esphome_web_83e438_bench_gas_resistance
+
+  - platform: wifi_signal
+    id: wifi_rssi
+    update_interval: 30s
+
+font:
+  - file: "gfonts://Roboto"
+    id: font_small
+    size: 11
+
+globals:
+  # Screen mode: 0=BENCH, 1=OPTION2, 2=OPTION3
+  - id: screen_mode
+    type: int
+    restore_value: false
+    initial_value: '0'
+
+  # Menu overlay
+  - id: menu_active
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: menu_sel
+    type: int
+    restore_value: false
+    initial_value: '0'
+
+  # When menu opens, remember where we came from (so timeout returns)
+  - id: menu_prev_screen
+    type: int
+    restore_value: false
+    initial_value: '0'
+
+  # Menu inactivity timer (ms)
+  - id: menu_last_input_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+
+  # BENCH graph page: 0=T,1=H,2=P,3=G
+  - id: graph_page
+    type: int
+    restore_value: false
+    initial_value: '0'
+
+  # ========= Encoder (Arduino-style + direction guard) =========
+  - id: lastA
+    type: int
+    restore_value: false
+    initial_value: '1'
+
+  # Re-arm so we only count once per detent edge
+  - id: enc_armed
+    type: bool
+    restore_value: false
+    initial_value: "true"
+
+  # Step guard to avoid double-steps from bounce
+  - id: last_step_us
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+
+  # Two-sample direction guard
+  - id: enc_pending
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: enc_pending_b
+    type: int
+    restore_value: false
+    initial_value: '1'
+  - id: enc_pending_start_us
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+
+  # ========= Button (Arduino-style debounce + hold-to-open menu) =========
+  - id: lastButton
+    type: int
+    restore_value: false
+    initial_value: '1'
+  - id: lastButtonChange
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+
+  - id: btn_armed
+    type: bool
+    restore_value: false
+    initial_value: "true"
+
+  - id: press_start_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: long_fired
+    type: bool
+    restore_value: false
+    initial_value: "false"
+
+  # ========= History buffers (60 samples = 60 minutes) =========
+  - id: sample_idx
+    type: int
+    restore_value: false
+    initial_value: '0'
+  - id: sample_count
+    type: int
+    restore_value: false
+    initial_value: '0'
+
+  - id: buf_t
+    type: std::array<float, 60>
+    restore_value: false
+    initial_value: '{NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN}'
+  - id: buf_h
+    type: std::array<float, 60>
+    restore_value: false
+    initial_value: '{NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN}'
+  - id: buf_p
+    type: std::array<float, 60>
+    restore_value: false
+    initial_value: '{NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN}'
+  - id: buf_g
+    type: std::array<float, 60>
+    restore_value: false
+    initial_value: '{NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN,NAN}'
+
+interval:
+  # ========= Fast input loop (keep it tiny!) =========
+  - interval: 1ms
+    then:
+      - lambda: |-
+          // ----- Encoder: A falling edge, but with direction guard (B sampled twice) -----
+          const int a = digitalRead(4);
+          const uint32_t now_us = micros();
+
+          // re-arm only when A is high again (prevents multi-step bounce)
+          if (a == 1) {
+            id(enc_armed) = true;
+            id(enc_pending) = false;
+          }
+
+          // Start pending validation on a real falling edge
+          if (id(enc_armed) && !id(enc_pending) && id(lastA) == 1 && a == 0) {
+            id(enc_pending) = true;
+            id(enc_pending_b) = digitalRead(5);
+            id(enc_pending_start_us) = now_us;
+          }
+
+          // Validate pending after a short delay (next tick usually)
+          if (id(enc_pending)) {
+            const uint32_t CONFIRM_DELAY_US = 900;   // allow contacts to settle
+            if ((uint32_t)(now_us - id(enc_pending_start_us)) >= CONFIRM_DELAY_US) {
+              // Still low? (ensures this wasn't a bounce blip)
+              if (digitalRead(4) == 0) {
+                const int b2 = digitalRead(5);
+
+                // Only accept if B is consistent (direction guard)
+                if (b2 == id(enc_pending_b)) {
+                  const uint32_t STEP_GUARD_US = 2500;  // overall step dead-time
+                  if ((uint32_t)(now_us - id(last_step_us)) > STEP_GUARD_US) {
+                    id(last_step_us) = now_us;
+
+                    const int step = (b2 == 1) ? +1 : -1;  // same feel as your Arduino sketch
+
+                    if (id(menu_active)) {
+                      // any menu movement counts as "activity"
+                      id(menu_last_input_ms) = millis();
+
+                      if (step > 0) id(menu_sel) = (id(menu_sel) + 1) % 3;
+                      else          id(menu_sel) = (id(menu_sel) + 2) % 3;
+                    } else if (id(screen_mode) == 0) {
+                      if (step > 0) id(graph_page) = (id(graph_page) + 1) % 4;
+                      else          id(graph_page) = (id(graph_page) + 3) % 4;
+                    }
+                  }
+                }
+              }
+
+              // Either way, consume this edge and wait for A to return high
+              id(enc_pending) = false;
+              id(enc_armed) = false;
+            }
+          }
+
+          id(lastA) = a;
+
+          // ----- Button (Arduino-style debounce; click selects in menu; hold opens menu) -----
+          int sw = digitalRead(6);
+          const uint32_t now_ms = millis();
+
+          if (sw != id(lastButton)) {
+            id(lastButtonChange) = now_ms;
+            id(lastButton) = sw;
+          }
+
+          // debounce 30ms (same as your sketch)
+          if ((uint32_t)(now_ms - id(lastButtonChange)) > 30) {
+            // pressed (stable)
+            if (sw == 0 && id(btn_armed)) {
+              id(btn_armed) = false;
+              id(press_start_ms) = now_ms;
+              id(long_fired) = false;
+
+              // counts as activity if menu is up
+              if (id(menu_active)) {
+                id(menu_last_input_ms) = now_ms;
+
+                // select immediately on press
+                id(screen_mode) = id(menu_sel);
+                id(menu_active) = false;
+                id(long_fired) = true;   // consume so hold doesn't re-open
+              }
+            }
+
+            // held -> open menu (if not already)
+            const uint32_t HOLD_MS = 350;
+            if (sw == 0 && !id(btn_armed) && !id(long_fired)) {
+              if ((uint32_t)(now_ms - id(press_start_ms)) >= HOLD_MS) {
+                if (!id(menu_active)) {
+                  id(menu_active) = true;
+                  id(menu_prev_screen) = id(screen_mode);
+                  id(menu_sel) = id(screen_mode);
+                  id(menu_last_input_ms) = now_ms;  // starting activity timestamp
+                } else {
+                  // if already open, holding counts as activity too
+                  id(menu_last_input_ms) = now_ms;
+                }
+                id(long_fired) = true;
+              }
+            }
+
+            // released -> re-arm
+            if (sw == 1 && !id(btn_armed)) {
+              id(btn_armed) = true;
+              id(press_start_ms) = 0;
+            }
+          }
+
+  # ========= Menu inactivity timeout =========
+  - interval: 250ms
+    then:
+      - lambda: |-
+          if (id(menu_active)) {
+            const uint32_t now = millis();
+            if ((uint32_t)(now - id(menu_last_input_ms)) > 10000) {
+              // close menu and return to previous screen
+              id(screen_mode) = id(menu_prev_screen);
+              id(menu_active) = false;
+            }
+          }
+
+  # Auto-rotate graphs in BENCH (not in menu)
+#  - interval: 8s
+#    then:
+#      - lambda: |-
+#          if (!id(menu_active) && id(screen_mode) == 0) {
+#            id(graph_page) = (id(graph_page) + 1) % 4;
+#          }
+
+  # Sample once per minute into buffers
+  - interval: 60s
+    then:
+      - lambda: |-
+          const int i = id(sample_idx);
+          id(buf_t)[i] = id(bench_temp).state;
+          id(buf_h)[i] = id(bench_humidity).state;
+          id(buf_p)[i] = id(bench_pressure).state;
+          id(buf_g)[i] = id(bench_gas).state;
+
+          id(sample_idx) = (i + 1) % 60;
+          if (id(sample_count) < 60) id(sample_count)++;
+
+display:
+  # LEFT OLED 0x3C: Menu OR graph (BENCH) OR placeholder
+  - platform: ssd1306_i2c
+    model: "SSD1306 128x64"
+    address: 0x3C
+    update_interval: 250ms
+    lambda: |-
+      it.clear();
+
+      // MENU
+      if (id(menu_active)) {
+        it.print(0, 0, id(font_small), "MENU");
+        it.printf(0, 16, id(font_small), "%s BENCH",    (id(menu_sel)==0) ? ">" : "  ");
+        it.printf(0, 30, id(font_small), "%s OPTION 2", (id(menu_sel)==1) ? ">" : "  ");
+        it.printf(0, 44, id(font_small), "%s OPTION 3", (id(menu_sel)==2) ? ">" : "  ");
+        return;
+      }
+
+      // BENCH mode: graph
+      if (id(screen_mode) == 0) {
+        const char* name = "TEMP";
+        const std::array<float,60>* buf = &id(buf_t);
+        if (id(graph_page) == 1) { name = "HUM";  buf = &id(buf_h); }
+        else if (id(graph_page) == 2) { name = "PRES"; buf = &id(buf_p); }
+        else if (id(graph_page) == 3) { name = "GAS";  buf = &id(buf_g); }
+
+        it.print(0, 0, id(font_small), name);
+        it.printf(127, 0, id(font_small), TextAlign::TOP_RIGHT, "60m");
+
+        const int x0=0, y0=12, w=128, h=52;
+        it.rectangle(x0, y0, w, h);
+
+        if (id(sample_count) < 2) {
+          it.print(10, 34, id(font_small), "Collecting...");
+          return;
+        }
+
+        float vmin=NAN, vmax=NAN;
+        int start=(id(sample_idx)-id(sample_count)+60)%60;
+        for (int i=0; i<id(sample_count); i++) {
+          float v = (*buf)[(start+i)%60];
+          if (isnan(v)) continue;
+          if (isnan(vmin) || v < vmin) vmin = v;
+          if (isnan(vmax) || v > vmax) vmax = v;
+        }
+
+        if (isnan(vmin) || isnan(vmax) || vmin == vmax) { vmin=0; vmax=1; }
+        else {
+          float pad = (vmax - vmin) * 0.10f;
+          if (pad <= 0) pad = 1.0f;
+          vmin -= pad; vmax += pad;
+        }
+
+        int px=-1, py=-1;
+        for (int i=0; i<id(sample_count); i++) {
+          float v = (*buf)[(start+i)%60];
+          if (isnan(v)) continue;
+
+          int x = 1 + (int)((float)i / (float)(id(sample_count)-1) * (w-3));
+          float norm = (v - vmin) / (vmax - vmin);
+          if (norm < 0) norm = 0;
+          if (norm > 1) norm = 1;
+          int y = (y0+1) + (int)((1.0f - norm) * (h-3));
+
+          if (px >= 0) it.line(px, py, x, y);
+          px=x; py=y;
+        }
+        return;
+      }
+
+      // OPTION 2
+      if (id(screen_mode) == 1) {
+        it.print(0, 0, id(font_small), "OPTION 2");
+        it.print(0, 24, id(font_small), "- placeholder");
+        it.print(0, 44, id(font_small), "Hold for menu");
+        return;
+      }
+
+      // OPTION 3
+      it.print(0, 0, id(font_small), "OPTION 3");
+      it.print(0, 24, id(font_small), "- placeholder");
+      it.print(0, 44, id(font_small), "Hold for menu");
+
+  # RIGHT OLED 0x3D: BENCH dashboard only (blank in menu or other modes)
+  - platform: ssd1306_i2c
+    model: "SSD1306 128x64"
+    address: 0x3D
+    update_interval: 250ms
+    lambda: |-
+      it.clear();
+
+      if (id(menu_active) || id(screen_mode) != 0) {
+        return;
+      }
+
+      it.print(0,0,id(font_small),"BENCH");
+      if (id(ha_time).now().is_valid())
+        it.strftime(127,0,id(font_small),TextAlign::TOP_RIGHT,"%H:%M",id(ha_time).now());
+
+      it.printf(0,16,id(font_small),"T: %.1f C", id(bench_temp).state);
+      it.printf(0,28,id(font_small),"H: %.1f %%", id(bench_humidity).state);
+      it.printf(0,40,id(font_small),"P: %.0f hPa", id(bench_pressure).state);
+      it.printf(0,52,id(font_small),"G: %.0f", id(bench_gas).state);
+
+      it.printf(127,52,id(font_small),TextAlign::TOP_RIGHT,"%.0f", id(wifi_rssi).state);
